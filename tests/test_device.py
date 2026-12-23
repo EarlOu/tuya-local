@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from time import time
+from unittest.mock import MagicMock
 
 import pytest
 from homeassistant.core import CoreState
@@ -354,20 +355,93 @@ def test_get_property_returns_none_when_value_does_not_exist(subject):
 
 @pytest.mark.asyncio
 async def test_async_set_property_sends_to_api(subject, mock_api):
-    await subject.async_set_property("1", False)
+    mock_api().seqno = 1
+    mock_api().raw_sent = MagicMock(seqno=1, cmd=7)
 
+    async def send_and_ack():
+        task = asyncio.create_task(subject.async_set_property("1", False))
+        await asyncio.sleep(0)
+        assert 1 in subject._api_pending_acks
+        subject._api_pending_acks.pop(1).set()
+        await task
+
+    await send_and_ack()
     mock_api().set_multiple_values.assert_called_once()
-    assert subject._api_cmd_queue.qsize() == 1
+    assert not subject._api_pending_acks
 
 
 @pytest.mark.asyncio
-async def test_send_control_clears_cmd_queue_on_error(subject, mock_api):
+async def test_send_control_clears_pending_ack_on_error(subject, mock_api):
+    mock_api().seqno = 2
     mock_api().set_multiple_values.return_value = {"Error": "Command failed"}
 
     await subject.async_set_property("1", False)
 
     mock_api().set_multiple_values.assert_called_once()
-    assert subject._api_cmd_queue.qsize() == 0
+    assert not subject._api_pending_acks
+
+
+@pytest.mark.asyncio
+async def test_send_control_retries_once_on_ack_timeout(subject, mock_api):
+    subject._ACK_TIMEOUT = 0.02
+    seqnos = iter([10, 11])
+
+    def fake_set_values(props, nowait=True):
+        s = next(seqnos)
+        mock_api().raw_sent = MagicMock(seqno=s, cmd=7)
+        mock_api().seqno = s + 1
+        return None
+
+    mock_api().seqno = 10
+    mock_api().set_multiple_values.side_effect = fake_set_values
+
+    await subject.async_set_property("1", False)
+
+    assert mock_api().set_multiple_values.call_count == 2
+    assert not subject._api_pending_acks
+    # Control timeout must NOT forcibly close the shared gateway socket
+    mock_api()._check_socket_close.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_send_control_wakes_immediately_when_push_confirms_property(
+    subject, mock_api
+):
+    subject._ACK_TIMEOUT = 1.0
+    mock_api().seqno = 20
+    mock_api().raw_sent = MagicMock(seqno=20, cmd=7)
+
+    async def confirm_via_push():
+        await asyncio.sleep(0.01)
+        # Simulate cmd=8 push confirming DP "1" = False while cmd=7 ACK was omitted
+        subject._remove_properties_from_pending_updates({"1": False})
+
+    start = time()
+    await asyncio.gather(
+        subject.async_set_property("1", False),
+        confirm_via_push(),
+    )
+    elapsed = time() - start
+
+    mock_api().set_multiple_values.assert_called_once()
+    assert elapsed < 0.3
+    assert not subject._api_pending_acks
+    assert not subject._own_pending_acks
+
+
+@pytest.mark.asyncio
+async def test_send_control_does_not_hold_api_lock_while_waiting_ack(subject, mock_api):
+    subject._ACK_TIMEOUT = 0.5
+    mock_api().seqno = 30
+    mock_api().raw_sent = MagicMock(seqno=30, cmd=7)
+
+    task = asyncio.create_task(subject.async_set_property("1", False))
+    await asyncio.sleep(0)
+    assert 30 in subject._api_pending_acks
+    # _api_lock must NOT be held while awaiting ACK (prevents deadlock with async_receive)
+    assert not subject._api_lock.locked()
+    subject._api_pending_acks.pop(30).set()
+    await task
 
 
 @pytest.mark.asyncio
@@ -663,26 +737,41 @@ async def test_unregister_last_entity(subject, mocker):
 @pytest.mark.asyncio
 async def test_async_receive(subject, mock_api, mocker):
     mocker.patch("asyncio.sleep", return_value=None)
+    msg_hb = mocker.MagicMock()
+    msg_hb.payload = b""
+    msg_hb.cmd = 9  # HEART_BEAT
+    msg_hb.seqno = 0
+    msg_late_ack = mocker.MagicMock()
+    msg_late_ack.payload = b""
+    msg_late_ack.cmd = 7
+    msg_late_ack.seqno = 99
     msg_ack = mocker.MagicMock()
     msg_ack.payload = b""
+    msg_ack.cmd = 7
+    msg_ack.seqno = 42
     msg_data = mocker.MagicMock()
     msg_data.payload = b"data"
 
-    mock_api()._get_socket.side_effect = [905, True, True, True]
+    mock_api()._get_socket.side_effect = [905, True, True, True, True, True]
     mock_api()._receive.side_effect = [
         ConnectionResetError("socket closed"),
+        msg_hb,
+        msg_late_ack,
         msg_ack,
         msg_data,
     ]
     mock_api()._process_message.return_value = {"dps": {"1": "UPDATED"}}
 
-    await subject._api_cmd_queue.put(None)
+    ack_event = asyncio.Event()
+    subject._api_pending_acks[42] = ack_event
+
     subject._running = True
     loop = subject.async_receive()
 
     result = await loop.__anext__()
     mock_api()._check_socket_close.assert_called_once_with(True)
-    assert subject._api_cmd_queue.qsize() == 0
+    assert ack_event.is_set()
+    assert 42 not in subject._api_pending_acks
     assert result == {"1": "UPDATED"}
 
     subject._running = False

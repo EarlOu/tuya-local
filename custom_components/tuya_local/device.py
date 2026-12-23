@@ -2,6 +2,7 @@
 API for Tuya Local devices.
 """
 
+from collections import deque
 import asyncio
 import logging
 from asyncio.exceptions import CancelledError
@@ -50,6 +51,10 @@ def _collect_possible_matches(cached_state, product_ids):
 
 
 class TuyaLocalDevice(object):
+    _ACK_TIMEOUT = 1.5
+    _CONTROL_RETRY_LIMIT = 1
+    _MAX_IN_FLIGHT_COMMANDS = 1
+
     def __init__(
         self,
         name,
@@ -92,6 +97,7 @@ class TuyaLocalDevice(object):
         self._api_working_protocol_failures = 0
         self._online = True
         self._poll_queue = asyncio.Queue()
+        self._own_pending_acks = []
         self.dev_id = dev_id
         self.dev_cid = dev_cid
         try:
@@ -101,18 +107,31 @@ class TuyaLocalDevice(object):
                     self._api_lock = hass.data[DOMAIN][dev_id].get(
                         "tuyadevicelock", asyncio.Lock()
                     )
-                    self._api_cmd_queue = hass.data[DOMAIN][dev_id].get(
-                        "tuyadevicequeue", asyncio.Queue(1)
+                    self._api_cmd_semaphore = hass.data[DOMAIN][dev_id].get(
+                        "tuyadevicesemaphore",
+                        asyncio.Semaphore(self._MAX_IN_FLIGHT_COMMANDS),
+                    )
+                    self._api_pending_acks = hass.data[DOMAIN][dev_id].get(
+                        "tuyadeviceacks", {}
+                    )
+                    self._api_recent_acks = hass.data[DOMAIN][dev_id].get(
+                        "tuyadevicerecentacks", deque(maxlen=16)
                     )
                 else:
                     device = tinytuya.Device(dev_id, address, local_key)
                     self._api_lock = asyncio.Lock()
-                    self._api_cmd_queue = asyncio.Queue(1)
+                    self._api_cmd_semaphore = asyncio.Semaphore(
+                        self._MAX_IN_FLIGHT_COMMANDS
+                    )
+                    self._api_pending_acks = {}
+                    self._api_recent_acks = deque(maxlen=16)
                     if name != "Test":
                         hass.data[DOMAIN][dev_id] = {
                             "tuyadevice": device,
                             "tuyadevicelock": self._api_lock,
-                            "tuyadevicequeue": self._api_cmd_queue,
+                            "tuyadevicesemaphore": self._api_cmd_semaphore,
+                            "tuyadeviceacks": self._api_pending_acks,
+                            "tuyadevicerecentacks": self._api_recent_acks,
                         }
                 if dev_cid:
                     self._api = tinytuya.Device(
@@ -447,7 +466,6 @@ class TuyaLocalDevice(object):
                             await self._hass.async_add_executor_job(
                                 lambda: self._api.subdev_query(nowait=True)
                             )
-                    await asyncio.sleep(1)
                     continue
                 except Exception:
                     _LOGGER.exception("Error when polling socket")
@@ -456,13 +474,32 @@ class TuyaLocalDevice(object):
                     continue
 
                 if not msg or len(msg.payload) == 0:
-                    # Null payload, this is an ACK packet.
-                    try:
-                        self._api_cmd_queue.get_nowait()
-                    except asyncio.QueueEmpty:
-                        _LOGGER.warning("%s: cmd queue is empty", self.name)
-
-                    _LOGGER.debug("PROTOCOL: ACKED %d", self._api_cmd_queue.qsize())
+                    # Null payload: could be a heartbeat reply (cmd=9, seqno=0) or a control ACK.
+                    cmd = getattr(msg, "cmd", None) if msg else None
+                    seqno = getattr(msg, "seqno", None) if msg else None
+                    if (
+                        cmd == tinytuya.HEART_BEAT
+                        or not isinstance(seqno, int)
+                        or seqno <= 0
+                    ):
+                        _LOGGER.debug(
+                            "PROTOCOL: Ignoring non-control empty payload (cmd=%s, seqno=%s)",
+                            cmd,
+                            seqno,
+                        )
+                        continue
+                    event = self._api_pending_acks.pop(seqno, None)
+                    if event is not None:
+                        event.set()
+                        _LOGGER.debug("PROTOCOL: ACKED seqno=%d", seqno)
+                    else:
+                        self._api_recent_acks.append(seqno)
+                        _LOGGER.debug(
+                            "%s: Ignoring unexpected/late ACK seqno=%d (cmd=%s)",
+                            self.name,
+                            seqno,
+                            cmd,
+                        )
                     continue
 
                 poll = self._api._process_message(msg)
@@ -657,6 +694,9 @@ class TuyaLocalDevice(object):
             for key, value in self._pending_updates.items()
             if key not in data or not value["sent"] or data[key] != value["value"]
         }
+        for props, event in list(self._own_pending_acks):
+            if not self._has_unconfirmed_properties(props):
+                event.set()
 
     async def _send_pending_updates(self):
         pending_properties = self._get_unsent_properties()
@@ -670,6 +710,19 @@ class TuyaLocalDevice(object):
         await self._async_send_control_and_wait_ack(
             lambda: self._set_values(pending_properties),
             "Failed to update device state.",
+            properties=pending_properties,
+        )
+
+    def _get_transport_api(self):
+        if self.dev_cid and getattr(self._api, "parent", None) is not None:
+            return self._api.parent
+        return self._api
+
+    def _has_unconfirmed_properties(self, properties):
+        pending_updates = self._get_pending_updates()
+        return any(
+            key in pending_updates and pending_updates[key]["value"] == value
+            for key, value in properties.items()
         )
 
     def _set_values(self, properties):
@@ -683,24 +736,84 @@ class TuyaLocalDevice(object):
                 pending_updates[key]["sent"] = True
         return retval
 
-    async def _async_send_control_and_wait_ack(self, func, error_message):
-        try:
-            async with self._api_lock:
+    async def _async_send_control_and_wait_ack(
+        self, func, error_message, properties=None
+    ):
+        transport = self._get_transport_api()
+        max_attempts = 1 + (self._CONTROL_RETRY_LIMIT if properties else 0)
+        retval = None
+
+        for attempt in range(max_attempts):
+            event = None
+            seqno = None
+            async with self._api_cmd_semaphore:
                 try:
-                    await asyncio.wait_for(self._api_cmd_queue.put(None), 5)
+                    async with self._api_lock:
+                        expected_seqno = getattr(transport, "seqno", None)
+                        if isinstance(expected_seqno, int) and expected_seqno > 0:
+                            seqno = expected_seqno
+                            event = asyncio.Event()
+                            self._api_pending_acks[seqno] = event
+
+                        retval = await self._hass.async_add_executor_job(func)
+                        if isinstance(retval, dict) and "Error" in retval:
+                            raise AttributeError(retval["Error"])
+
+                        raw_sent = getattr(transport, "raw_sent", None)
+                        actual_seqno = getattr(raw_sent, "seqno", None)
+                        if (
+                            isinstance(actual_seqno, int)
+                            and actual_seqno > 0
+                            and actual_seqno != seqno
+                        ):
+                            if seqno is not None:
+                                self._api_pending_acks.pop(seqno, None)
+                            seqno = actual_seqno
+                            if seqno in self._api_recent_acks:
+                                self._api_recent_acks.remove(seqno)
+                                event = None
+                            else:
+                                event = asyncio.Event()
+                                self._api_pending_acks[seqno] = event
+                        if seqno is not None:
+                            _LOGGER.debug("PROTOCOL: SENT seqno=%d", seqno)
+                except Exception:
+                    _LOGGER.exception("%s: %s", self.name, error_message)
+                    if seqno is not None:
+                        self._api_pending_acks.pop(seqno, None)
+                    return None
+
+                if event is None:
+                    return retval
+
+                own_entry = (properties, event) if properties else None
+                if own_entry is not None:
+                    self._own_pending_acks.append(own_entry)
+                    if not self._has_unconfirmed_properties(properties):
+                        event.set()
+
+                try:
+                    await asyncio.wait_for(event.wait(), self._ACK_TIMEOUT)
+                    return retval
                 except asyncio.TimeoutError:
-                    _LOGGER.warning("%s: Timeout waiting for cmd queue", self.name)
-                _LOGGER.debug("PROTOCOL: SENT %d", self._api_cmd_queue.qsize())
-                retval = await self._hass.async_add_executor_job(func)
-                if isinstance(retval, dict) and "Error" in retval:
-                    raise AttributeError(retval["Error"])
-        except Exception:
-            _LOGGER.exception("%s: %s", self.name, error_message)
-            try:
-                self._api_cmd_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                _LOGGER.warning("%s: cmd queue is empty", self.name)
-            return None
+                    self._api_pending_acks.pop(seqno, None)
+                    _LOGGER.warning(
+                        "%s: Timeout waiting for ACK seqno=%d (attempt %d/%d)",
+                        self.name,
+                        seqno,
+                        attempt + 1,
+                        max_attempts,
+                    )
+                    if properties and not self._has_unconfirmed_properties(properties):
+                        _LOGGER.debug(
+                            "%s: Properties already confirmed by push; skipping retry",
+                            self.name,
+                        )
+                        return retval
+                finally:
+                    self._api_pending_acks.pop(seqno, None)
+                    if own_entry is not None and own_entry in self._own_pending_acks:
+                        self._own_pending_acks.remove(own_entry)
         return retval
 
     async def _retry_on_failed_connection(self, func, error_message):
@@ -894,7 +1007,9 @@ def setup_device(hass: HomeAssistant, config: dict):
         "device": device,
         "tuyadevice": device._api,
         "tuyadevicelock": device._api_lock,
-        "tuyadevicequeue": device._api_cmd_queue,
+        "tuyadevicesemaphore": device._api_cmd_semaphore,
+        "tuyadeviceacks": device._api_pending_acks,
+        "tuyadevicerecentacks": device._api_recent_acks,
     }
 
     return device
@@ -914,7 +1029,9 @@ async def async_delete_device(hass: HomeAssistant, config: dict):
         device_entry.pop("device", None)
     device_entry.pop("tuyadevice", None)
     device_entry.pop("tuyadevicelock", None)
-    device_entry.pop("tuyadevicequeue", None)
+    device_entry.pop("tuyadevicesemaphore", None)
+    device_entry.pop("tuyadeviceacks", None)
+    device_entry.pop("tuyadevicerecentacks", None)
     # Platform setup may cache entity instances in this bucket by config_id.
     # Only drop empty buckets here; async_unload_entry removes the whole bucket
     # after forwarded platform unloads complete.
